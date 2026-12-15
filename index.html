@@ -1,0 +1,217 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #layer { position: absolute; inset: 0; overflow: hidden; }
+  #layer.idle { pointer-events: none; }
+  #layer.armed { cursor: crosshair; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 1; transition: opacity .12s ease; }
+  svg[hidden] { display: none; }
+  #dim { fill: rgba(0, 0, 0, .6); fill-rule: evenodd; }
+  #hole {
+    fill: none; stroke: rgba(255, 255, 255, .9); stroke-width: 1.5;
+    vector-effect: non-scaling-stroke;
+    filter: drop-shadow(0 0 2px rgba(0, 0, 0, .8));
+  }
+  #hole.dash { stroke-dasharray: 5 4; }
+  #hint {
+    position: absolute; left: 50%; bottom: 4%; transform: translateX(-50%);
+    background: rgba(0, 0, 0, .75); color: #fff; padding: .5em 1em; border-radius: .6em;
+    font-size: 14px; pointer-events: none; white-space: nowrap;
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="layer" class="idle">
+  <svg id="shade" viewBox="0 0 100 100" preserveAspectRatio="none" hidden>
+    <path id="dim"></path>
+    <rect id="hole"></rect>
+  </svg>
+  <div id="hint" hidden>Drag a rectangle to spotlight it — tap or press F to cancel</div>
+</div>
+
+<script>
+  // Focus — a Presio plugin.
+  //  - background (the presenter's device, hidden): owns the state — whether
+  //    the draw tool is armed, and the spotlighted rectangle, in fractions of
+  //    the page. Handles the "focus" command (toolbar button / F key) and
+  //    broadcasts the state as a retained, deck-scoped message, so every
+  //    viewer's slide layer, and the presenter's after a reload, keep in step.
+  //  - slide (a layer over the page, on the presenter's current slide and on
+  //    every viewer): draws the shade — dark everywhere except the chosen
+  //    rectangle. On the presenter's device the layer takes the page's input
+  //    while the tool is armed, so a drag draws the rectangle; viewers only
+  //    ever render.
+  // The full API: presio.xyz/plugins.md. Its types: presio.ch/sdk/v1/presio.d.ts.
+
+  if (presio.surface === "background") background();
+  else if (presio.surface === "slide") slideSurface();
+
+  function background() {
+    let tool = false;   // the draw tool is armed
+    let rect = null;    // { x, y, w, h } in fractions of the page, or null
+
+    function render() {
+      const active = tool || !!rect;
+      presio.ui.setButton("focus", {
+        active,
+        label: tool ? "Cancel focus" : rect ? "Clear focus" : "Focus",
+        tooltip: tool
+          ? "Click the slide and drag a rectangle to spotlight it"
+          : rect ? "Clear the spotlight (or press " + (presio.commands.shortcut("focus") || "F") + ")"
+                 : "Spotlight an area — the rest of the slide dims"
+      });
+      presio.ui.setStatus("state", rect
+        ? { text: "Focused", icon: "eye", command: "focus", tooltip: "Clear the spotlight" }
+        : null);
+    }
+
+    function publish() {
+      presio.messages.send("focus-state", { tool, rect }, { retain: "deck" });
+      render();
+    }
+
+    // The command cycles: idle → armed → (a rectangle drawn) → spotlighted → cleared.
+    presio.commands.register("focus", () => {
+      if (tool) tool = false;        // armed: disarm, keep any spotlight
+      else if (rect) rect = null;    // spotlighted: clear the shade
+      else tool = true;              // idle: arm the draw tool
+      publish();
+    });
+
+    // The presenter's slide layer drew (or abandoned) a rectangle.
+    presio.messages.onMessage(({ type, payload, from }) => {
+      if (from !== "presenter") return;
+      if (type === "focus-commit" && payload) {
+        tool = false;
+        rect = payload.rect || null;
+        publish();
+      } else if (type === "focus-cancel") {
+        tool = false;                 // a tap, not a drag: just disarm
+        publish();
+      } else if (type === "focus-state") {
+        // Our own retained state, replayed after a reload — stay in step.
+        tool = !!(payload && payload.tool);
+        rect = (payload && payload.rect) || null;
+        render();
+      }
+    });
+
+    // A spotlight usually belongs to one slide.
+    presio.slide.onChange(() => {
+      if ((rect || tool) && presio.settings.get("clearOnSlideChange")) {
+        tool = false;
+        rect = null;
+        publish();
+      }
+    });
+
+    render();
+  }
+
+  function slideSurface() {
+    const layer = document.getElementById("layer");
+    const shade = document.getElementById("shade");
+    const dim = document.getElementById("dim");
+    const hole = document.getElementById("hole");
+    const hint = document.getElementById("hint");
+    const presenter = presio.role === "presenter";
+
+    let tool = false;   // mirror of the background's state
+    let rect = null;
+    let drag = null;    // { id, x0, y0, x1, y1 } in fractions of the page
+
+    function darkness() {
+      return Math.min(95, Math.max(10, presio.settings.get("darkness") || 60)) / 100;
+    }
+
+    function dragRect() {
+      return {
+        x: Math.min(drag.x0, drag.x1),
+        y: Math.min(drag.y0, drag.y1),
+        w: Math.abs(drag.x1 - drag.x0),
+        h: Math.abs(drag.y1 - drag.y0)
+      };
+    }
+
+    function drawSpot(r, dashed) {
+      const ok = r && r.w > 0.001 && r.h > 0.001;
+      shade.hidden = !ok;
+      if (!ok) return;
+      const n = v => (Math.round(v * 1000) / 1000).toString();
+      dim.setAttribute("fill", "rgba(0,0,0," + darkness().toFixed(2) + ")");
+      dim.setAttribute("d", "M0 0h100v100H0Z M" + n(r.x) + " " + n(r.y) + "h" + n(r.w) + "v" + n(r.h) + "h-" + n(r.w) + "Z");
+      hole.setAttribute("x", n(r.x));
+      hole.setAttribute("y", n(r.y));
+      hole.setAttribute("width", n(r.w));
+      hole.setAttribute("height", n(r.h));
+      hole.classList.toggle("dash", !!dashed);
+    }
+
+    function render() {
+      const armed = presenter && tool;
+      layer.classList.toggle("armed", armed);
+      layer.classList.toggle("idle", !armed);
+      hint.hidden = !armed;
+      if (presenter) presio.ui.setInteractive(armed);   // viewers never take the page's input
+      drawSpot(drag ? dragRect() : rect, !!drag);
+    }
+
+    function frac(e) {
+      const b = layer.getBoundingClientRect();
+      return { x: (e.clientX - b.left) / b.width, y: (e.clientY - b.top) / b.height };
+    }
+
+    window.addEventListener("pointerdown", e => {
+      if (!presenter || !tool) return;
+      if (drag) { drag = null; render(); return; }   // a second finger is Presio's: drop what the first began
+      const p = frac(e);
+      drag = { id: e.pointerId, x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+      render();
+    });
+    window.addEventListener("pointermove", e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const p = frac(e);
+      drag.x1 = p.x; drag.y1 = p.y;
+      render();
+    });
+    function endDrag(cancel) {
+      const r = dragRect();
+      drag = null;
+      if (!cancel && r.w > 0.02 && r.h > 0.02) {
+        // A real rectangle: commit it. Shown here at once; the background
+        // confirms it to every device with the retained state.
+        rect = r; tool = false;
+        presio.messages.send("focus-commit", { rect: r });
+      } else {
+        // A tap, not a drag — take it as "never mind", and disarm.
+        tool = false;
+        presio.messages.send("focus-cancel");
+      }
+      render();
+    }
+    window.addEventListener("pointerup", e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      endDrag(false);
+    });
+    window.addEventListener("pointercancel", e => {
+      if (!drag || e.pointerId !== drag.id) return;
+      drag = null;       // system took the gesture: drop the drag, stay armed
+      render();
+    });
+
+    presio.messages.onMessage(({ type, payload, from }) => {
+      if (type !== "focus-state" || from !== "presenter") return;   // ignore our own commit/cancel chirps
+      tool = !!(payload && payload.tool);
+      rect = (payload && payload.rect) || null;
+      render();
+    });
+    presio.settings.onChange(render);
+    render();
+  }
+</script>
+</body>
+</html>

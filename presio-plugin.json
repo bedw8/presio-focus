@@ -1,0 +1,44 @@
+{
+  "$schema": "https://presio.ch/schema/plugin-manifest.schema.json",
+  "presio": 1,
+  "name": "focus",
+  "displayName": "Focus",
+  "version": "0.1.0",
+  "author": "bedw8",
+  "description": "Draw a rectangle on the slide and everything outside it dims, so the audience's eyes go where you point.",
+  "main": "index.html",
+  "surfaces": ["background", "slide"],
+  "activation": ["always"],
+  "permissions": [],
+  "contributes": {
+    "commands": [
+      { "id": "focus", "title": "Focus: spotlight an area of the slide", "icon": "eye" }
+    ],
+    "buttons": [
+      {
+        "command": "focus",
+        "location": "controller.toolbar",
+        "label": "Focus",
+        "tooltip": "Draw a rectangle to spotlight — the rest of the slide dims"
+      }
+    ],
+    "keybindings": [{ "command": "focus", "keys": [{ "key": "f" }] }],
+    "status": [
+      { "id": "state", "location": "controller.header", "tooltip": "A focus area is set on the slide" }
+    ],
+    "settings": {
+      "darkness": {
+        "type": "number",
+        "minimum": 10,
+        "maximum": 95,
+        "default": 60,
+        "description": "How dark the shade around the spotlighted area is (percent)."
+      },
+      "clearOnSlideChange": {
+        "type": "boolean",
+        "default": true,
+        "description": "Clear the focus when the presenter changes slides."
+      }
+    }
+  }
+}
