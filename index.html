@@ -16,6 +16,19 @@
     filter: drop-shadow(0 0 2px rgba(0, 0, 0, .8));
   }
   #hole.dash { stroke-dasharray: 5 4; }
+
+  /* The zoomed view: a dark backdrop, and the spotlighted area rendered
+     sharp at the size it fills. Both animate between the spotlight and it. */
+  #zoom { position: absolute; inset: 0; pointer-events: none; }
+  #backdrop { position: absolute; inset: 0; background: #000; opacity: 0; }
+  #zoomed {
+    position: absolute; transform-origin: 0 0; background: #fff;
+    box-shadow: 0 1vmin 5vmin rgba(0, 0, 0, .6); outline: 1.5px solid rgba(255, 255, 255, .9);
+  }
+  #zoomed canvas { display: block; width: 100%; height: 100%; }
+  .animate #backdrop { transition: opacity .35s ease; }
+  .animate #zoomed { transition: transform .35s cubic-bezier(.2, .7, .2, 1); }
+
   #hint {
     position: absolute; left: 50%; bottom: 4%; transform: translateX(-50%);
     background: rgba(0, 0, 0, .75); color: #fff; padding: .5em 1em; border-radius: .6em;
@@ -26,7 +39,7 @@
 </head>
 <body>
 <div id="layer" class="idle">
-  <!-- An HTML wrapper, so `hidden` works (it doesn't on SVG elements).
+  <!-- HTML wrappers, so `hidden` works (it doesn't on SVG elements).
        The SVG's units are fractions of the page: 0..1 on both axes. -->
   <div id="shade" hidden>
     <svg viewBox="0 0 1 1" preserveAspectRatio="none">
@@ -34,55 +47,66 @@
       <rect id="hole"></rect>
     </svg>
   </div>
+  <div id="zoom" hidden>
+    <div id="backdrop"></div>
+    <div id="zoomed"></div>
+  </div>
   <div id="hint" hidden>Drag a rectangle to spotlight it — tap or press F to cancel</div>
 </div>
 
 <script>
   // Focus — a Presio plugin.
   //  - background (the presenter's device, hidden): owns the state — whether
-  //    the draw tool is armed, and the spotlighted rectangle, in fractions of
-  //    the page. Handles the "focus" command (toolbar button / F key) and
-  //    broadcasts the state as a retained, deck-scoped message, so every
-  //    viewer's slide layer, and the presenter's after a reload, keep in step.
+  //    the draw tool is armed, the spotlighted rectangle (fractions of the
+  //    page), the slide it's on, and whether it's zoomed. Handles the "focus"
+  //    (F) and "zoom" (Z) commands and broadcasts the state as a retained,
+  //    deck-scoped message, so every viewer's slide layer, and the
+  //    presenter's after a reload, keep in step.
   //  - slide (a layer over the page, on the presenter's current slide and on
-  //    every viewer): draws the shade — dark everywhere except the chosen
-  //    rectangle. On the presenter's device the layer takes the page's input
-  //    while the tool is armed, so a drag draws the rectangle; viewers only
-  //    ever render.
-  // The full API: presio.xyz/plugins.md. Its types: presio.ch/sdk/v1/presio.d.ts.
+  //    every viewer): draws the shade — dark everywhere except the rectangle —
+  //    and, zoomed, the rectangle's part of the page rendered with pdf.js at
+  //    the size it fills. On the presenter's device the layer takes the
+  //    page's input while the tool is armed, so a drag draws the rectangle.
+  // The full API: presio.ch/plugins.md. Its types: presio.ch/sdk/v1/presio.d.ts.
 
   if (presio.surface === "background") background();
   else if (presio.surface === "slide") slideSurface();
 
   function background() {
-    let tool = false;   // the draw tool is armed
-    let rect = null;    // { x, y, w, h } in fractions of the page, or null
+    let tool = false;    // the draw tool is armed
+    let rect = null;     // { x, y, w, h } in fractions of the page, or null
+    let slide = null;    // the slide the rectangle is on
+    let zoom = false;    // the rectangle is zoomed to fill the slide
 
     function render() {
-      const active = tool || !!rect;
+      const key = presio.commands.shortcut("focus") || "F";
       presio.ui.setButton("focus", {
-        active,
-        label: tool ? "Cancel focus" : rect ? "Clear focus" : "Focus",
-        tooltip: tool
-          ? "Click the slide and drag a rectangle to spotlight it"
-          : rect ? "Clear the spotlight (or press " + (presio.commands.shortcut("focus") || "F") + ")"
-                 : "Spotlight an area — the rest of the slide dims"
+        active: tool || !!rect,
+        label: tool ? "Cancel focus" : rect ? "Clear focus" : "Focus"
       });
+      presio.ui.setButton("zoom", { hidden: !rect, active: zoom, label: zoom ? "Unzoom" : "Zoom" });
       presio.ui.setStatus("state", rect
-        ? { text: "Focused", icon: "eye", command: "focus", tooltip: "Clear the spotlight" }
+        ? { text: zoom ? "Zoomed" : "Focused", icon: "eye", command: "focus", tooltip: "Clear the spotlight (" + key + ")" }
         : null);
     }
 
     function publish() {
-      presio.messages.send("focus-state", { tool, rect }, { retain: "deck" });
+      presio.messages.send("focus-state", { tool, rect, slide, zoom }, { retain: "deck" });
       render();
     }
 
-    // The command cycles: idle → armed → (a rectangle drawn) → spotlighted → cleared.
+    // F cycles: idle → armed → (a rectangle drawn) → spotlighted → cleared.
     presio.commands.register("focus", () => {
-      if (tool) tool = false;        // armed: disarm, keep any spotlight
-      else if (rect) rect = null;    // spotlighted: clear the shade
-      else tool = true;              // idle: arm the draw tool
+      if (tool) tool = false;                         // armed: disarm, keep any spotlight
+      else if (rect) { rect = null; zoom = false; }   // spotlighted: clear it (and the zoom)
+      else tool = true;                               // idle: arm the draw tool
+      publish();
+    });
+
+    // Z zooms the spotlighted area to fill the slide, and back.
+    presio.commands.register("zoom", () => {
+      if (!rect) return;
+      zoom = !zoom;
       publish();
     });
 
@@ -92,6 +116,8 @@
       if (type === "focus-commit" && payload) {
         tool = false;
         rect = payload.rect || null;
+        slide = presio.slide.current;
+        zoom = false;
         publish();
       } else if (type === "focus-cancel") {
         tool = false;                 // a tap, not a drag: just disarm
@@ -100,6 +126,8 @@
         // Our own retained state, replayed after a reload — stay in step.
         tool = !!(payload && payload.tool);
         rect = (payload && payload.rect) || null;
+        slide = (payload && payload.slide) || null;
+        zoom = !!(payload && payload.zoom);
         render();
       }
     });
@@ -109,9 +137,11 @@
       if ((rect || tool) && presio.settings.get("clearOnSlideChange")) {
         tool = false;
         rect = null;
+        zoom = false;
         publish();
       }
     });
+    presio.onContextChange(render);   // the presenter rebound a key
 
     render();
   }
@@ -122,14 +152,24 @@
     const dim = document.getElementById("dim");
     const hole = document.getElementById("hole");
     const hint = document.getElementById("hint");
+    const zoomEl = document.getElementById("zoom");
+    const backdrop = document.getElementById("backdrop");
+    const zoomed = document.getElementById("zoomed");
     const presenter = presio.role === "presenter";
 
     let tool = false;   // mirror of the background's state
     let rect = null;
+    let slide = null;
+    let zoom = false;
     let drag = null;    // { id, x0, y0, x1, y1 } in fractions of the page
 
     function darkness() {
       return Math.min(95, Math.max(10, presio.settings.get("darkness") || 60)) / 100;
+    }
+
+    // The rectangle belongs to one slide: show nothing on any other.
+    function onItsSlide() {
+      return slide == null || slide === presio.slide.current;
     }
 
     function dragRect() {
@@ -141,13 +181,20 @@
       };
     }
 
+    // While zoomed the spotlight's hole is closed — the zoomed view covers it
+    // exactly when that happens, so the switch can't be seen — and the shade
+    // is then the backdrop's base.
+    let holeClosed = false;
+
     function drawSpot(r, dashed) {
       const ok = r && r.w > 0.001 && r.h > 0.001;
       shade.hidden = !ok;
       if (!ok) return;
       const n = v => (Math.round(v * 10000) / 10000).toString();
       dim.style.fill = "rgba(0,0,0," + darkness().toFixed(2) + ")";
-      dim.setAttribute("d", "M0 0H1V1H0Z M" + n(r.x) + " " + n(r.y) + "h" + n(r.w) + "v" + n(r.h) + "h-" + n(r.w) + "Z");
+      hole.style.display = holeClosed ? "none" : "";
+      dim.setAttribute("d", "M0 0H1V1H0Z" + (holeClosed ? "" :
+        " M" + n(r.x) + " " + n(r.y) + "h" + n(r.w) + "v" + n(r.h) + "h-" + n(r.w) + "Z"));
       hole.setAttribute("x", n(r.x));
       hole.setAttribute("y", n(r.y));
       hole.setAttribute("width", n(r.w));
@@ -155,13 +202,174 @@
       hole.classList.toggle("dash", !!dashed);
     }
 
+    // ---- Zoom -------------------------------------------------------------
+
+    // Where the zoomed rectangle goes: as big as fits, with a margin,
+    // centred, keeping its shape. All fractions of the page.
+    function fit(r) {
+      const k = 0.94 * Math.min(1 / r.w, 1 / r.h);
+      const w = r.w * k, h = r.h * k;
+      return { x: (1 - w) / 2, y: (1 - h) / 2, w, h, k };
+    }
+
+    // The transform that puts the zoomed box back over the spotlight.
+    function collapsed(r, f) {
+      const tx = (r.x - f.x) / f.w * 100, ty = (r.y - f.y) / f.h * 100;
+      return "translate(" + tx + "%, " + ty + "%) scale(" + (1 / f.k) + ")";
+    }
+
+    // The deck, opened with pdf.js once per frame (and again if it changes).
+    let docPromise = null;
+    function deckDoc() {
+      if (!docPromise) {
+        docPromise = (async () => {
+          const lib = await import(new URL("vendor/pdfjs/pdf.min.mjs", document.baseURI).href);
+          lib.GlobalWorkerOptions.workerSrc = new URL("vendor/pdfjs/pdf.worker.min.mjs", document.baseURI).href;
+          const data = await presio.deck.bytes();
+          return lib.getDocument({ data, isEvalSupported: false }).promise;
+        })();
+        docPromise.catch(err => { console.error("Focus: can't open the deck", err); docPromise = null; });
+      }
+      return docPromise;
+    }
+    presio.deck.onChange(() => {
+      const old = docPromise;
+      docPromise = null;
+      cache = null;
+      if (old) old.then(d => d.destroy()).catch(() => {});
+      render();
+    });
+
+    // The rectangle's part of the page, rendered at the size it's shown
+    // zoomed, at the screen's resolution. The last one is kept.
+    let cache = null;   // { key, canvas }
+    function renderKey(r, s) {
+      const b = layer.getBoundingClientRect();
+      return JSON.stringify([r, s, Math.round(b.width), Math.round(b.height), window.devicePixelRatio || 1]);
+    }
+    async function renderZoom(r, s) {
+      const key = renderKey(r, s);
+      if (cache && cache.key === key) return cache.canvas;
+      const doc = await deckDoc();
+      const page = await doc.getPage(Math.min(Math.max(1, s || 1), doc.numPages));
+      const base = page.getViewport({ scale: 1 });
+      const b = layer.getBoundingClientRect();
+      const f = fit(r);
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      let cw = f.w * b.width * dpr;
+      const limit = Math.min(1, 4096 / cw, 4096 / (f.h * b.height * dpr), Math.sqrt(16e6 / (cw * f.h * b.height * dpr)));
+      cw = Math.max(1, Math.round(cw * limit));
+      const scale = cw / (r.w * base.width);
+      const ch = Math.max(1, Math.round(r.h * base.height * scale));
+      const viewport = page.getViewport({ scale, offsetX: -r.x * base.width * scale, offsetY: -r.y * base.height * scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, cw, ch);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      cache = { key, canvas };
+      return canvas;
+    }
+
+    let zoomShown = false;   // the zoomed view is up (or going up)
+    let zoomToken = 0;       // the latest zoom in/out; older async work gives way
+
+    function placeZoomed(r) {
+      const f = fit(r);
+      zoomed.style.left = f.x * 100 + "%";
+      zoomed.style.top = f.y * 100 + "%";
+      zoomed.style.width = f.w * 100 + "%";
+      zoomed.style.height = f.h * 100 + "%";
+      return f;
+    }
+
+    async function zoomIn() {
+      const token = ++zoomToken;
+      zoomShown = true;
+      const r = rect, s = slide;
+      let canvas;
+      try { canvas = await renderZoom(r, s); }
+      catch (err) { console.error("Focus: can't render the zoom", err); zoomShown = false; return; }
+      if (token !== zoomToken) return;
+      zoomed.replaceChildren(canvas);
+      const f = placeZoomed(r);
+      // Start over the spotlight, then grow to fill the slide.
+      zoomEl.classList.remove("animate");
+      zoomed.style.transform = collapsed(r, f);
+      backdrop.style.opacity = "0";
+      zoomEl.hidden = false;
+      holeClosed = true;
+      drawSpot(rect, false);
+      zoomEl.getBoundingClientRect();   // commit the start before animating
+      zoomEl.classList.add("animate");
+      zoomed.style.transform = "none";
+      backdrop.style.opacity = String(backdropOpacity());
+    }
+
+    // The backdrop over the (now hole-less) shade: together, 85% dark — or
+    // the shade's own darkness, if that's darker.
+    function backdropOpacity() {
+      const d = darkness(), total = Math.max(0.85, d);
+      return 1 - (1 - total) / (1 - d);
+    }
+
+    function zoomOut(r) {
+      const token = ++zoomToken;
+      zoomShown = false;
+      if (zoomEl.hidden) return;
+      if (r) {
+        zoomEl.classList.add("animate");
+        zoomed.style.transform = collapsed(r, placeZoomed(r));
+        backdrop.style.opacity = "0";
+        setTimeout(() => {
+          if (token !== zoomToken) return;
+          holeClosed = false;   // back over the spotlight: open it again
+          render();
+          zoomEl.hidden = true;
+        }, 380);
+      } else {
+        holeClosed = false;
+        zoomEl.hidden = true;   // the spotlight is gone too: just go
+      }
+    }
+
+    // Sharpen the zoom when the slide's size changes.
+    let resizeTimer = null;
+    new ResizeObserver(() => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(async () => {
+        if (!zoomShown || !rect) return;
+        const token = zoomToken;
+        try {
+          const canvas = await renderZoom(rect, slide);
+          if (token === zoomToken && zoomShown) zoomed.replaceChildren(canvas);
+        } catch (err) { /* keep the old one */ }
+      }, 200);
+    }).observe(layer);
+
+    // ---- State ------------------------------------------------------------
+
+    let lastRect = null;
     function render() {
       const armed = presenter && tool;
       layer.classList.toggle("armed", armed);
       layer.classList.toggle("idle", !armed);
       hint.hidden = !armed;
       if (presenter) presio.ui.setInteractive(armed);   // viewers never take the page's input
-      drawSpot(drag ? dragRect() : rect, !!drag);
+
+      const here = onItsSlide();
+      drawSpot(drag ? dragRect() : here ? rect : null, !!drag);
+
+      const want = !!(zoom && rect && here && !drag);
+      if (zoomShown && !zoomEl.hidden) backdrop.style.opacity = String(backdropOpacity());   // darkness changed
+      if (want && !zoomShown) zoomIn();
+      else if (!want && zoomShown) zoomOut(rect && here ? rect : null);
+
+      // Get the zoom ready while a spotlight is up, so Z is instant.
+      if (rect && here && !zoom && rect !== lastRect) renderZoom(rect, slide).catch(() => {});
+      lastRect = rect;
     }
 
     function frac(e) {
@@ -182,13 +390,14 @@
       drag.x1 = p.x; drag.y1 = p.y;
       render();
     });
-    function endDrag(cancel) {
+    window.addEventListener("pointerup", e => {
+      if (!drag || e.pointerId !== drag.id) return;
       const r = dragRect();
       drag = null;
-      if (!cancel && r.w > 0.02 && r.h > 0.02) {
+      if (r.w > 0.02 && r.h > 0.02) {
         // A real rectangle: commit it. Shown here at once; the background
         // confirms it to every device with the retained state.
-        rect = r; tool = false;
+        rect = r; tool = false; zoom = false; slide = presio.slide.current;
         presio.messages.send("focus-commit", { rect: r });
       } else {
         // A tap, not a drag — take it as "never mind", and disarm.
@@ -196,14 +405,10 @@
         presio.messages.send("focus-cancel");
       }
       render();
-    }
-    window.addEventListener("pointerup", e => {
-      if (!drag || e.pointerId !== drag.id) return;
-      endDrag(false);
     });
     window.addEventListener("pointercancel", e => {
       if (!drag || e.pointerId !== drag.id) return;
-      drag = null;       // system took the gesture: drop the drag, stay armed
+      drag = null;       // the system took the gesture: drop the drag, stay armed
       render();
     });
 
@@ -211,8 +416,11 @@
       if (type !== "focus-state" || from !== "presenter") return;   // ignore our own commit/cancel chirps
       tool = !!(payload && payload.tool);
       rect = (payload && payload.rect) || null;
+      slide = (payload && payload.slide) || null;
+      zoom = !!(payload && payload.zoom);
       render();
     });
+    presio.slide.onChange(render);
     presio.settings.onChange(render);
     render();
   }

@@ -3,16 +3,17 @@
   "presio": 1,
   "name": "focus",
   "displayName": "Focus",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "author": "bedw8",
-  "description": "Draw a rectangle on the slide and everything outside it dims, so the audience's eyes go where you point.",
+  "description": "Draw a rectangle on the slide and everything outside it dims; press Z to zoom the spotlighted area to fill the screen.",
   "main": "index.html",
   "surfaces": ["background", "slide"],
   "activation": ["always"],
-  "permissions": [],
+  "permissions": ["deck"],
   "contributes": {
     "commands": [
-      { "id": "focus", "title": "Focus: spotlight an area of the slide", "icon": "eye" }
+      { "id": "focus", "title": "Focus: spotlight an area of the slide", "icon": "eye" },
+      { "id": "zoom", "title": "Focus: zoom into the spotlighted area", "icon": "sparkles" }
     ],
     "buttons": [
       {
@@ -20,9 +21,18 @@
         "location": "controller.toolbar",
         "label": "Focus",
         "tooltip": "Draw a rectangle to spotlight — the rest of the slide dims"
+      },
+      {
+        "command": "zoom",
+        "location": "controller.toolbar",
+        "label": "Zoom",
+        "tooltip": "Zoom into the spotlighted area"
       }
     ],
-    "keybindings": [{ "command": "focus", "keys": [{ "key": "f" }] }],
+    "keybindings": [
+      { "command": "focus", "keys": [{ "key": "f" }] },
+      { "command": "zoom", "keys": [{ "key": "z" }] }
+    ],
     "status": [
       { "id": "state", "location": "controller.header", "tooltip": "A focus area is set on the slide" }
     ],
