@@ -17,17 +17,24 @@
   }
   #hole.dash { stroke-dasharray: 5 4; }
 
-  /* The zoomed view: a dark backdrop, and the spotlighted area rendered
-     sharp at the size it fills. Both animate between the spotlight and it. */
+  /* The presenter's grip on the spotlight: drag it to move it. */
+  #grip { position: absolute; pointer-events: auto; cursor: grab; touch-action: none; }
+
+  /* The zoomed view: a dark backdrop, and a window onto the page showing the
+     spotlighted area at the size it fills. Both animate between the
+     spotlight and it. Inside the window, each rendering of the page sits
+     where its part of the page is (see layoutZoom). */
   #zoom { position: absolute; inset: 0; pointer-events: none; }
+  #zoom.pannable { pointer-events: auto; cursor: grab; touch-action: none; }
   #backdrop { position: absolute; inset: 0; background: #000; opacity: 0; }
   #zoomed {
-    position: absolute; transform-origin: 0 0; background: #fff;
+    position: absolute; transform-origin: 0 0; background: #fff; overflow: hidden;
     box-shadow: 0 1vmin 5vmin rgba(0, 0, 0, .6); outline: 1.5px solid rgba(255, 255, 255, .9);
   }
-  #zoomed canvas { display: block; width: 100%; height: 100%; }
+  #zoomed canvas { position: absolute; display: block; }
   .animate #backdrop { transition: opacity .35s ease; }
   .animate #zoomed { transition: transform .35s cubic-bezier(.2, .7, .2, 1); }
+  .moving, .moving * { cursor: grabbing !important; }
 
   #hint {
     position: absolute; left: 50%; bottom: 4%; transform: translateX(-50%);
@@ -47,6 +54,7 @@
       <rect id="hole"></rect>
     </svg>
   </div>
+  <div id="grip" hidden title="Drag to move the spotlight"></div>
   <div id="zoom" hidden>
     <div id="backdrop"></div>
     <div id="zoomed"></div>
@@ -64,9 +72,11 @@
   //    presenter's after a reload, keep in step.
   //  - slide (a layer over the page, on the presenter's current slide and on
   //    every viewer): draws the shade — dark everywhere except the rectangle —
-  //    and, zoomed, the rectangle's part of the page rendered with pdf.js at
-  //    the size it fills. On the presenter's device the layer takes the
-  //    page's input while the tool is armed, so a drag draws the rectangle.
+  //    and, zoomed, the page around the rectangle rendered with pdf.js at the
+  //    size it fills. On the presenter's device it takes the page's input
+  //    while the tool is armed (a drag draws the rectangle), on the spotlight
+  //    (a drag moves it) and, zoomed, everywhere (a drag pans). Moves stream
+  //    to every screen as they happen, and the background keeps where they end.
   // The full API: presio.ch/plugins.md. Its types: presio.ch/sdk/v1/presio.d.ts.
 
   if (presio.surface === "background") background();
@@ -110,7 +120,7 @@
       publish();
     });
 
-    // The presenter's slide layer drew (or abandoned) a rectangle.
+    // The presenter's slide layer drew, abandoned or moved a rectangle.
     presio.messages.onMessage(({ type, payload, from }) => {
       if (from !== "presenter") return;
       if (type === "focus-commit" && payload) {
@@ -121,6 +131,9 @@
         publish();
       } else if (type === "focus-cancel") {
         tool = false;                 // a tap, not a drag: just disarm
+        publish();
+      } else if (type === "focus-move" && payload && payload.rect && rect) {
+        rect = payload.rect;          // a move ended here: keep it, zoomed or not
         publish();
       } else if (type === "focus-state") {
         // Our own retained state, replayed after a reload — stay in step.
@@ -151,6 +164,7 @@
     const shade = document.getElementById("shade");
     const dim = document.getElementById("dim");
     const hole = document.getElementById("hole");
+    const grip = document.getElementById("grip");
     const hint = document.getElementById("hint");
     const zoomEl = document.getElementById("zoom");
     const backdrop = document.getElementById("backdrop");
@@ -161,7 +175,10 @@
     let rect = null;
     let slide = null;
     let zoom = false;
-    let drag = null;    // { id, x0, y0, x1, y1 } in fractions of the page
+    let drag = null;    // drawing: { id, x0, y0, x1, y1 } in fractions of the page
+    let move = null;    // moving: { id, x0, y0, start: rect, zoomed }
+
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
     function darkness() {
       return Math.min(95, Math.max(10, presio.settings.get("darkness") || 60)) / 100;
@@ -202,17 +219,25 @@
       hole.classList.toggle("dash", !!dashed);
     }
 
+    function place(el, r) {
+      el.style.left = r.x * 100 + "%";
+      el.style.top = r.y * 100 + "%";
+      el.style.width = r.w * 100 + "%";
+      el.style.height = r.h * 100 + "%";
+    }
+
     // ---- Zoom -------------------------------------------------------------
 
     // Where the zoomed rectangle goes: as big as fits, with a margin,
-    // centred, keeping its shape. All fractions of the page.
+    // centred, keeping its shape. All fractions of the page. Moving the
+    // rectangle doesn't change it (only its size does).
     function fit(r) {
       const k = 0.94 * Math.min(1 / r.w, 1 / r.h);
       const w = r.w * k, h = r.h * k;
       return { x: (1 - w) / 2, y: (1 - h) / 2, w, h, k };
     }
 
-    // The transform that puts the zoomed box back over the spotlight.
+    // The transform that puts the zoomed window back over the spotlight.
     function collapsed(r, f) {
       const tx = (r.x - f.x) / f.w * 100, ty = (r.y - f.y) / f.h * 100;
       return "translate(" + tx + "%, " + ty + "%) scale(" + (1 / f.k) + ")";
@@ -232,36 +257,20 @@
       }
       return docPromise;
     }
-    presio.deck.onChange(() => {
-      const old = docPromise;
-      docPromise = null;
-      cache = null;
-      if (old) old.then(d => d.destroy()).catch(() => {});
-      render();
-    });
 
-    // The rectangle's part of the page, rendered at the size it's shown
-    // zoomed, at the screen's resolution. The last one is kept.
-    let cache = null;   // { key, canvas }
-    function renderKey(r, s) {
-      const b = layer.getBoundingClientRect();
-      return JSON.stringify([r, s, Math.round(b.width), Math.round(b.height), window.devicePixelRatio || 1]);
-    }
-    async function renderZoom(r, s) {
-      const key = renderKey(r, s);
-      if (cache && cache.key === key) return cache.canvas;
+    // Render part of a page (`src`, fractions of it) `pxWidth` device pixels
+    // wide, kept within what a canvas can hold. Resolves to { canvas, src }.
+    async function renderArea(src, s, pxWidth) {
       const doc = await deckDoc();
-      const page = await doc.getPage(Math.min(Math.max(1, s || 1), doc.numPages));
+      const page = await doc.getPage(clamp(s || 1, 1, doc.numPages));
       const base = page.getViewport({ scale: 1 });
-      const b = layer.getBoundingClientRect();
-      const f = fit(r);
-      const dpr = Math.min(window.devicePixelRatio || 1, 3);
-      let cw = f.w * b.width * dpr;
-      const limit = Math.min(1, 4096 / cw, 4096 / (f.h * b.height * dpr), Math.sqrt(16e6 / (cw * f.h * b.height * dpr)));
-      cw = Math.max(1, Math.round(cw * limit));
-      const scale = cw / (r.w * base.width);
-      const ch = Math.max(1, Math.round(r.h * base.height * scale));
-      const viewport = page.getViewport({ scale, offsetX: -r.x * base.width * scale, offsetY: -r.y * base.height * scale });
+      const aspect = (src.h * base.height) / (src.w * base.width);
+      let cw = pxWidth;
+      cw *= Math.min(1, 4096 / cw, 4096 / (cw * aspect), Math.sqrt(16e6 / (cw * cw * aspect)));
+      cw = Math.max(1, Math.round(cw));
+      const scale = cw / (src.w * base.width);
+      const ch = Math.max(1, Math.round(src.h * base.height * scale));
+      const viewport = page.getViewport({ scale, offsetX: -src.x * base.width * scale, offsetY: -src.y * base.height * scale });
       const canvas = document.createElement("canvas");
       canvas.width = cw;
       canvas.height = ch;
@@ -269,35 +278,84 @@
       ctx.fillStyle = "#fff";
       ctx.fillRect(0, 0, cw, ch);
       await page.render({ canvasContext: ctx, viewport }).promise;
-      cache = { key, canvas };
-      return canvas;
+      return { canvas, src, s };
+    }
+
+    function pixelWidth(fraction) {
+      return fraction * layer.getBoundingClientRect().width * Math.min(window.devicePixelRatio || 1, 3);
+    }
+    function sizeKey() {
+      const b = layer.getBoundingClientRect();
+      return [Math.round(b.width), Math.round(b.height), window.devicePixelRatio || 1];
+    }
+
+    // Two renderings, kept: the spotlighted area, sharp at the size it's
+    // zoomed to, and the whole page at that zoom (as sharp as a canvas
+    // allows) to pan over. Each is redone only when what it shows changes.
+    let sharp = null, sharpKey = null, sharpJob = null;   // { canvas, src }
+    let whole = null, wholeKey = null, wholeJob = null;
+    function renderSharp(r, s) {
+      const key = JSON.stringify([r, s, sizeKey()]);
+      if (sharpKey === key) return sharpJob;
+      sharpKey = key;
+      sharpJob = renderArea(r, s, pixelWidth(fit(r).w)).then(out => (sharp = out));
+      sharpJob.catch(() => { if (sharpKey === key) sharpKey = null; });
+      return sharpJob;
+    }
+    function renderWhole(r, s) {
+      const k = fit(r).k;
+      const key = JSON.stringify([Math.round(k * 1000), s, sizeKey()]);
+      if (wholeKey === key) return wholeJob;
+      wholeKey = key;
+      wholeJob = renderArea({ x: 0, y: 0, w: 1, h: 1 }, s, pixelWidth(k)).then(out => (whole = out));
+      wholeJob.catch(() => { if (wholeKey === key) wholeKey = null; });
+      return wholeJob;
+    }
+    function forgetRenders() {
+      sharp = whole = null;
+      sharpKey = wholeKey = null;
+    }
+
+    presio.deck.onChange(() => {
+      const old = docPromise;
+      docPromise = null;
+      forgetRenders();
+      if (old) old.then(d => d.destroy()).catch(() => {});
+      render();
+    });
+
+    // Lay the renderings out in the zoomed window for rectangle `r`: each
+    // where its part of the page is, the whole page under the sharp area.
+    function layoutZoom(r) {
+      const shown = [whole, sharp].filter(x => x && x.s === slide);
+      for (const { canvas, src } of shown) {
+        canvas.style.left = (src.x - r.x) / r.w * 100 + "%";
+        canvas.style.top = (src.y - r.y) / r.h * 100 + "%";
+        canvas.style.width = src.w / r.w * 100 + "%";
+        canvas.style.height = src.h / r.h * 100 + "%";
+      }
+      const want = shown.map(x => x.canvas);
+      if (want.length !== zoomed.children.length || want.some((c, i) => zoomed.children[i] !== c)) {
+        zoomed.replaceChildren(...want);
+      }
     }
 
     let zoomShown = false;   // the zoomed view is up (or going up)
     let zoomToken = 0;       // the latest zoom in/out; older async work gives way
 
-    function placeZoomed(r) {
-      const f = fit(r);
-      zoomed.style.left = f.x * 100 + "%";
-      zoomed.style.top = f.y * 100 + "%";
-      zoomed.style.width = f.w * 100 + "%";
-      zoomed.style.height = f.h * 100 + "%";
-      return f;
-    }
-
     async function zoomIn() {
       const token = ++zoomToken;
       zoomShown = true;
       const r = rect, s = slide;
-      let canvas;
-      try { canvas = await renderZoom(r, s); }
+      try { await renderSharp(r, s); }
       catch (err) { console.error("Focus: can't render the zoom", err); zoomShown = false; return; }
       if (token !== zoomToken) return;
-      zoomed.replaceChildren(canvas);
-      const f = placeZoomed(r);
+      const f = fit(rect);
+      place(zoomed, f);
+      layoutZoom(rect);
       // Start over the spotlight, then grow to fill the slide.
       zoomEl.classList.remove("animate");
-      zoomed.style.transform = collapsed(r, f);
+      zoomed.style.transform = collapsed(rect, f);
       backdrop.style.opacity = "0";
       zoomEl.hidden = false;
       holeClosed = true;
@@ -306,6 +364,8 @@
       zoomEl.classList.add("animate");
       zoomed.style.transform = "none";
       backdrop.style.opacity = String(backdropOpacity());
+      // Then the whole page, to pan over.
+      renderWhole(rect, slide).then(() => { if (zoomShown && rect) layoutZoom(rect); }).catch(() => {});
     }
 
     // The backdrop over the (now hole-less) shade: together, 85% dark — or
@@ -321,7 +381,7 @@
       if (zoomEl.hidden) return;
       if (r) {
         zoomEl.classList.add("animate");
-        zoomed.style.transform = collapsed(r, placeZoomed(r));
+        zoomed.style.transform = collapsed(r, fit(r));
         backdrop.style.opacity = "0";
         setTimeout(() => {
           if (token !== zoomToken) return;
@@ -335,62 +395,153 @@
       }
     }
 
+    // While the zoomed rectangle moves, show what's there (the whole page
+    // under the old sharp area), then sharpen once it settles.
+    let settleTimer = null;
+    function zoomMoved() {
+      if (!zoomShown || zoomEl.hidden || !rect) return;
+      layoutZoom(rect);
+      renderWhole(rect, slide).then(() => { if (zoomShown && rect) layoutZoom(rect); }).catch(() => {});
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        const r = rect, token = zoomToken;
+        if (!r || !zoomShown || move) return;
+        renderSharp(r, slide).then(() => { if (token === zoomToken && zoomShown && rect) layoutZoom(rect); }).catch(() => {});
+      }, 150);
+    }
+
     // Sharpen the zoom when the slide's size changes.
-    let resizeTimer = null;
     new ResizeObserver(() => {
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(async () => {
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
         if (!zoomShown || !rect) return;
         const token = zoomToken;
-        try {
-          const canvas = await renderZoom(rect, slide);
-          if (token === zoomToken && zoomShown) zoomed.replaceChildren(canvas);
-        } catch (err) { /* keep the old one */ }
+        Promise.all([renderSharp(rect, slide), renderWhole(rect, slide)])
+          .then(() => { if (token === zoomToken && zoomShown && rect) layoutZoom(rect); })
+          .catch(() => {});
       }, 200);
     }).observe(layer);
 
     // ---- State ------------------------------------------------------------
 
+    let lastInteractive = "";
+    function setInteractive(value) {
+      const json = JSON.stringify(value);
+      if (json === lastInteractive) return;
+      lastInteractive = json;
+      presio.ui.setInteractive(value);
+    }
+
     let lastRect = null;
     function render() {
+      const here = onItsSlide();
       const armed = presenter && tool;
+      const movable = presenter && !tool && !!rect && here && !drag;
       layer.classList.toggle("armed", armed);
       layer.classList.toggle("idle", !armed);
       hint.hidden = !armed;
-      if (presenter) presio.ui.setInteractive(armed);   // viewers never take the page's input
 
-      const here = onItsSlide();
       drawSpot(drag ? dragRect() : here ? rect : null, !!drag);
 
       const want = !!(zoom && rect && here && !drag);
       if (zoomShown && !zoomEl.hidden) backdrop.style.opacity = String(backdropOpacity());   // darkness changed
       if (want && !zoomShown) zoomIn();
       else if (!want && zoomShown) zoomOut(rect && here ? rect : null);
+      else if (want && rect !== lastRect) zoomMoved();
 
-      // Get the zoom ready while a spotlight is up, so Z is instant.
-      if (rect && here && !zoom && rect !== lastRect) renderZoom(rect, slide).catch(() => {});
+      // The presenter's input: everything while drawing; zoomed, everything
+      // (a drag pans); spotlighted, just the spotlight (a drag moves it).
+      grip.hidden = !(movable && !zoomShown);
+      if (!grip.hidden) place(grip, rect);
+      zoomEl.classList.toggle("pannable", movable && zoomShown);
+      // (All of it while a move is going, so a quick drag can't outrun the area.)
+      if (presenter) setInteractive(armed || move || (movable && zoomShown) ? true : movable ? [rect] : false);
+
+      // Get the zoom ready while a spotlight is up, so Z is instant — once
+      // it has stopped moving.
+      clearTimeout(prepTimer);
+      if (rect && here && !zoom && !move) {
+        prepTimer = setTimeout(() => {
+          if (rect && onItsSlide() && !zoom && !move) renderSharp(rect, slide).catch(() => {});
+        }, 300);
+      }
       lastRect = rect;
     }
+    let prepTimer = null;
 
     function frac(e) {
       const b = layer.getBoundingClientRect();
       return { x: (e.clientX - b.left) / b.width, y: (e.clientY - b.top) / b.height };
     }
+    function inside(p, r) {
+      return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+    }
+
+    // Stream a move to every screen while it happens: the latest position
+    // only, at most once a frame.
+    let liveQueued = false;
+    function sendLive() {
+      if (liveQueued) return;
+      liveQueued = true;
+      requestAnimationFrame(() => {
+        liveQueued = false;
+        if (move && rect) presio.messages.send("focus-live", { rect }, { volatile: true });
+      });
+    }
 
     window.addEventListener("pointerdown", e => {
-      if (!presenter || !tool) return;
-      if (drag) { drag = null; render(); return; }   // a second finger is Presio's: drop what the first began
+      if (!presenter) return;
+      if (drag || move) {   // a second finger is Presio's: drop what the first began
+        if (move) {
+          rect = move.start;
+          move = null;
+          document.body.classList.remove("moving");
+          presio.messages.send("focus-live", { rect }, { volatile: true });
+        }
+        drag = null;
+        render();
+        return;
+      }
       const p = frac(e);
-      drag = { id: e.pointerId, x0: p.x, y0: p.y, x1: p.x, y1: p.y };
-      render();
+      if (tool) {
+        drag = { id: e.pointerId, x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+        try { e.target.setPointerCapture(e.pointerId); } catch (err) {}
+        render();
+      } else if (rect && onItsSlide() && (zoomShown || inside(p, rect))) {
+        move = { id: e.pointerId, x0: p.x, y0: p.y, start: rect, zoomed: zoomShown, k: fit(rect).k };
+        document.body.classList.add("moving");
+        e.preventDefault();
+        // Keep getting the pointer if it leaves the slide mid-drag. (Touches
+        // Presio forwards can't be captured: it throws for those.)
+        try { e.target.setPointerCapture(e.pointerId); } catch (err) {}
+      }
     });
     window.addEventListener("pointermove", e => {
-      if (!drag || e.pointerId !== drag.id) return;
-      const p = frac(e);
-      drag.x1 = p.x; drag.y1 = p.y;
-      render();
+      if (drag && e.pointerId === drag.id) {
+        const p = frac(e);
+        drag.x1 = p.x; drag.y1 = p.y;
+        render();
+      } else if (move && e.pointerId === move.id) {
+        const p = frac(e), s = move.start;
+        let dx = p.x - move.x0, dy = p.y - move.y0;
+        // Zoomed, the page moves with the pointer (the window onto it pans
+        // the other way); otherwise the spotlight follows the pointer.
+        if (move.zoomed) { dx = -dx / move.k; dy = -dy / move.k; }
+        rect = { x: clamp(s.x + dx, 0, 1 - s.w), y: clamp(s.y + dy, 0, 1 - s.h), w: s.w, h: s.h };
+        render();
+        sendLive();
+      }
     });
+    function endMove() {
+      const moved = rect !== move.start;
+      move = null;
+      document.body.classList.remove("moving");
+      if (moved) presio.messages.send("focus-move", { rect });
+      render();
+      if (zoomShown) zoomMoved();   // sharpen where it stopped
+    }
     window.addEventListener("pointerup", e => {
+      if (move && e.pointerId === move.id) { endMove(); return; }
       if (!drag || e.pointerId !== drag.id) return;
       const r = dragRect();
       drag = null;
@@ -407,18 +558,25 @@
       render();
     });
     window.addEventListener("pointercancel", e => {
+      if (move && e.pointerId === move.id) { endMove(); return; }
       if (!drag || e.pointerId !== drag.id) return;
       drag = null;       // the system took the gesture: drop the drag, stay armed
       render();
     });
 
     presio.messages.onMessage(({ type, payload, from }) => {
-      if (type !== "focus-state" || from !== "presenter") return;   // ignore our own commit/cancel chirps
-      tool = !!(payload && payload.tool);
-      rect = (payload && payload.rect) || null;
-      slide = (payload && payload.slide) || null;
-      zoom = !!(payload && payload.zoom);
-      render();
+      if (from !== "presenter" || !payload) return;   // ignore our own commit/cancel chirps
+      if (type === "focus-live") {
+        // The presenter is moving it: follow along (the state confirms where it ends).
+        if (!move && rect && payload.rect) { rect = payload.rect; render(); }
+      } else if (type === "focus-state") {
+        if (move) return;   // our own move is still going; its end decides
+        tool = !!payload.tool;
+        rect = payload.rect || null;
+        slide = payload.slide || null;
+        zoom = !!payload.zoom;
+        render();
+      }
     });
     presio.slide.onChange(render);
     presio.settings.onChange(render);
