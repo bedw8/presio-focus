@@ -7,9 +7,9 @@
   #layer { position: absolute; inset: 0; overflow: hidden; }
   #layer.idle { pointer-events: none; }
   #layer.armed { cursor: crosshair; }
-  svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 1; transition: opacity .12s ease; }
-  svg[hidden] { display: none; }
-  #dim { fill: rgba(0, 0, 0, .6); fill-rule: evenodd; }
+  #shade { position: absolute; inset: 0; }
+  #shade svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
+  #dim { fill-rule: evenodd; }
   #hole {
     fill: none; stroke: rgba(255, 255, 255, .9); stroke-width: 1.5;
     vector-effect: non-scaling-stroke;
@@ -26,10 +26,14 @@
 </head>
 <body>
 <div id="layer" class="idle">
-  <svg id="shade" viewBox="0 0 100 100" preserveAspectRatio="none" hidden>
-    <path id="dim"></path>
-    <rect id="hole"></rect>
-  </svg>
+  <!-- An HTML wrapper, so `hidden` works (it doesn't on SVG elements).
+       The SVG's units are fractions of the page: 0..1 on both axes. -->
+  <div id="shade" hidden>
+    <svg viewBox="0 0 1 1" preserveAspectRatio="none">
+      <path id="dim"></path>
+      <rect id="hole"></rect>
+    </svg>
+  </div>
   <div id="hint" hidden>Drag a rectangle to spotlight it — tap or press F to cancel</div>
 </div>
 
@@ -141,9 +145,9 @@
       const ok = r && r.w > 0.001 && r.h > 0.001;
       shade.hidden = !ok;
       if (!ok) return;
-      const n = v => (Math.round(v * 1000) / 1000).toString();
-      dim.setAttribute("fill", "rgba(0,0,0," + darkness().toFixed(2) + ")");
-      dim.setAttribute("d", "M0 0h100v100H0Z M" + n(r.x) + " " + n(r.y) + "h" + n(r.w) + "v" + n(r.h) + "h-" + n(r.w) + "Z");
+      const n = v => (Math.round(v * 10000) / 10000).toString();
+      dim.style.fill = "rgba(0,0,0," + darkness().toFixed(2) + ")";
+      dim.setAttribute("d", "M0 0H1V1H0Z M" + n(r.x) + " " + n(r.y) + "h" + n(r.w) + "v" + n(r.h) + "h-" + n(r.w) + "Z");
       hole.setAttribute("x", n(r.x));
       hole.setAttribute("y", n(r.y));
       hole.setAttribute("width", n(r.w));

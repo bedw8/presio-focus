@@ -15,4 +15,4 @@ viewer's phone.
 It's a Presio plugin: an HTML page plus a manifest, loaded from this repo.
 Load it with:
 
-**https://presio.ch/?plugins=bedw8/focus@v0.1.0**
+**https://presio.ch/?plugins=bedw8/focus@v0.1.1**

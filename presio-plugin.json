@@ -3,7 +3,7 @@
   "presio": 1,
   "name": "focus",
   "displayName": "Focus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "bedw8",
   "description": "Draw a rectangle on the slide and everything outside it dims, so the audience's eyes go where you point.",
   "main": "index.html",
